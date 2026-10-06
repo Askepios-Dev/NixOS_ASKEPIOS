@@ -68,8 +68,11 @@ Install NixOS from the official ISO and create your user.
 
 ## 📸 Screenshots
 
-*(Coming soon: desktop, bar and launcher screenshots.)*
+![Desktop](screenshots/sc1.png)
 
+![Barra](screenshots/sc2.png)
+
+![Launcher](screenshots/sc3.png)
 ---
 
 ## 🎯 Philosophy
