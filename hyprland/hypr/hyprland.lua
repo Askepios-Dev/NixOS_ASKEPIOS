@@ -278,6 +278,7 @@ local mainMod = "SUPER" -- Sets "Windows" key as main modifier
 -- Example binds, see https://wiki.hypr.land/Configuring/Basics/Binds/ for more
 
 -- Applications
+hl.bind(mainmod .. " + R", hl.dsp.exec_cmd("qs ipc call sidebar toggle"))
 hl.bind(mainMod .. " + SPACE", hl.dsp.global("quickshell:launcher"))
 hl.bind(mainMod .. " + ESCAPE", hl.dsp.global("quickshell:power"))
 hl.bind(mainMod .. " + O", hl.dsp.exec_cmd("obsidian"))
