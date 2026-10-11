@@ -1,7 +1,0 @@
-wallpaper {
-    monitor = eDP-1
-    path = /home/askepios/AskepiosVault/nixOSBackUp/wallpapers/yvonnensfw.png
-    fit_mode = cover
-}
-
-splash = false
