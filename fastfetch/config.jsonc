@@ -1,0 +1,25 @@
+{
+"$schema": "https://github.com/fastfetch-cli/fastfetch/raw/master/doc/json_schema.json",
+
+"logo": {
+"type": "file-raw",
+"source": "/home/askepios/.config/fastfetch/tux.txt"
+},
+"modules": [
+"title",
+"separator",
+"os",
+{
+"type": "disk",
+"key": "OS Age",
+"folders": ["/"],
+"format": "{create-time:10} ({days} days)"
+},
+"uptime",
+"cpu",
+"gpu",
+"memory",
+"disk",
+"break"
+]
+}
