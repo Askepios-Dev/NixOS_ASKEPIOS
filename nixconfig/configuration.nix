@@ -60,6 +60,14 @@ in
     LC_TIME = "es_CO.UTF-8";
   };
 
+hardware.graphics = {
+  enable = true;
+  enable32Bit = true;
+  extraPackages = with pkgs; [
+    vulkan-loader
+  ];
+};
+
 hardware.nvidia = {
   open = true;
   modesetting.enable = true;
@@ -137,12 +145,22 @@ programs.steam = {
   # You can use https://search.nixos.org/ to find more packages (and options).
   environment.systemPackages = with pkgs; [
      vim
+     libnotify
      wget
      fastfetch
      git
      neovim
+     lazygit
+     fd
+     gh
+     pyright
+     ruff
+     stylua
+     pokemon-colorscripts
      obsidian
      kitty
+     qbittorrent
+     heroic
      unzip
      fuzzel
      waybar
@@ -158,6 +176,7 @@ programs.steam = {
      slurp
      wl-clipboard
      cava
+     pipes
      btop
      cmatrix
      tree-sitter
@@ -168,6 +187,8 @@ programs.steam = {
      gamemode
      quickshell
      onlyoffice-desktopeditors
+     brightnessctl
+     wineWowPackages.stable
          (pkgs.writeTextDir "share/sddm/themes/breeze/theme.conf.user" ''
       [General]
       background = ${sddm-background}
