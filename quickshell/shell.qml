@@ -13,7 +13,7 @@ ShellRoot {
     id: root
 
     // =========================================================
-    // TEMA (cambia un color aqui y cambia en todo el shell)
+    // TEMA 
     // =========================================================
 
     readonly property color accent: "#f3d9ff"
