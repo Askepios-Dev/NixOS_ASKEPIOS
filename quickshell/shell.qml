@@ -22,6 +22,12 @@ ShellRoot {
     readonly property color bgBar: "#d91a1a1a"
     readonly property color surface: "#2a2a2a"
     readonly property color surfaceHi: "#383838"
+
+    // Sidebar translucida. Formato #AARRGGBB: AA = opacidad (ff = solida,
+    // 00 = invisible). Sube o baja AA para ajustar la transparencia.
+    readonly property color sidebarBg: "#cc1a1a1a"
+    readonly property color sidebarSurface: "#b32a2a2a"
+    readonly property color sidebarSurfaceHi: "#b3383838"
     readonly property color border: "#3d3d3d"
     readonly property color textDim: "#9a9a9a"
     readonly property color danger: "#ff6b6b"
@@ -117,7 +123,22 @@ ShellRoot {
             usage: root.appUsage,
             dnd: root.dnd,
             favorites: root.sbFavorites,
-            wallpaper: root.wpCurrent
+            wallpaper: root.wpCurrent,
+            leftTab: root.leftTab,
+            booru: {
+                tags: root.bvTags,
+                rating: root.bvRating,
+                limit: root.bvLimit,
+                cols: root.bvCols
+            },
+            calc: {
+                deg: root.calcDeg,
+                prog: root.calcProg,
+                bits: root.calcBits,
+                ans: root.calcAns,
+                vars: root.calcVars,
+                history: root.calcHistory.slice(0, 30)
+            }
         })
     }
 
@@ -169,6 +190,46 @@ ShellRoot {
                 // con un demonio externo hay que volver a aplicarlo al iniciar
                 if (!root.wpDraw)
                     Quickshell.execDetached(root.wpExternalCmd.concat([root.wpCurrent]))
+            }
+
+            if (st.leftTab === "booru" || st.leftTab === "calc")
+                root.leftTab = st.leftTab
+
+            if (st.booru) {
+                if (typeof st.booru.tags === "string") {
+                    root.bvTags = st.booru.tags
+                    bvTagField.text = st.booru.tags
+                }
+
+                if (st.booru.rating && root.sbRatings.indexOf(st.booru.rating) >= 0)
+                    root.bvRating = st.booru.rating
+
+                if (root.bvLimits.indexOf(st.booru.limit) >= 0)
+                    root.bvLimit = st.booru.limit
+
+                if (st.booru.cols >= 2 && st.booru.cols <= 4)
+                    root.bvCols = st.booru.cols
+            }
+
+            if (st.calc) {
+                if (st.calc.deg !== undefined)
+                    root.calcDeg = !!st.calc.deg
+
+                if (st.calc.prog !== undefined)
+                    root.calcProg = !!st.calc.prog
+
+                if (st.calc.bits === 8 || st.calc.bits === 16
+                        || st.calc.bits === 32 || st.calc.bits === 53)
+                    root.calcBits = st.calc.bits
+
+                if (typeof st.calc.ans === "number")
+                    root.calcAns = st.calc.ans
+
+                if (st.calc.vars)
+                    root.calcVars = st.calc.vars
+
+                if (Array.isArray(st.calc.history))
+                    root.calcHistory = st.calc.history
             }
 
             // ultima imagen vista: se vuelve a mostrar (desde el cache)
@@ -358,6 +419,26 @@ ShellRoot {
 
         function toggle(): void {
             root.toggleWallpapers()
+        }
+    }
+
+    // En hyprland.lua:
+    //   hl.bind(mainMod .. " + L", hl.dsp.global("quickshell:leftbar"))
+    GlobalShortcut {
+        name: "leftbar"
+        description: "Toggle left sidebar (booru + calculator)"
+
+        onPressed: {
+            console.log("[qs] shortcut: leftbar")
+            root.toggleLeftbar()
+        }
+    }
+
+    IpcHandler {
+        target: "leftbar"
+
+        function toggle(): void {
+            root.toggleLeftbar()
         }
     }
 
@@ -1876,6 +1957,1216 @@ ShellRoot {
     }
 
     // =========================================================
+    // BARRA IZQUIERDA (Super + L): visor de Danbooru + calculadora
+    // Oculta por defecto. La tira de iconos cambia de pestana.
+    // =========================================================
+
+    property bool leftOpen: false
+    property string leftTab: "booru"      // "booru" o "calc"
+
+    function toggleLeftbar() {
+        root.leftOpen = !root.leftOpen
+
+        if (root.leftOpen)
+            root.leftTabEntered()
+    }
+
+    function setLeftTab(tab) {
+        root.leftTab = tab
+        saveTimer.restart()
+        root.leftTabEntered()
+    }
+
+    function leftTabEntered() {
+        if (root.leftTab === "calc") {
+            // el campo de la calculadora toma el teclado al instante
+            Qt.callLater(function() { calcInput.forceActiveFocus() })
+        } else if (root.bvPosts.length === 0 && !root.bvLoading) {
+            root.bvFetch()
+        }
+    }
+
+    // =========================================================
+    // VISOR DE DANBOORU (cuadricula tipo ArchEclipse)
+    // Click en una imagen = enviarla a la sidebar derecha.
+    // Al pasar el mouse: favorito, abrir, copiar URL, wallpaper.
+    // =========================================================
+
+    property string bvTags: ""
+    property string bvRating: "general"
+    property int bvPage: 1
+    property int bvLimit: 20
+    property int bvCols: 3
+    property bool bvLoading: false
+    property string bvError: ""
+    property string bvStatus: ""
+
+    property var bvPosts: []
+    property var bvThumbs: ({})          // id -> ruta de la miniatura ya descargada
+    property var bvThumbPending: null
+    property string bvWallPath: ""
+
+    readonly property var bvLimits: [12, 20, 30, 40]
+
+    // descarga miniaturas en paralelo (6 a la vez) y avisa cada una que termina
+    readonly property string thumbScript: [
+        'UA="$1"; DIR="$2"; shift 2',
+        'mkdir -p "$DIR"',
+        'n=0',
+        'while [ $# -ge 3 ]; do',
+        '  id="$1"; u="$2"; f="$3"; shift 3',
+        '  (',
+        '    if [ ! -s "$f" ]; then curl -fsL -m 30 -A "$UA" -o "$f.part" "$u" && mv -f "$f.part" "$f"; fi',
+        '    rm -f "$f.part"',
+        '    [ -s "$f" ] && echo "$id"',
+        '  ) &',
+        '  n=$((n+1))',
+        '  [ $((n % 6)) -eq 0 ] && wait',
+        'done',
+        'wait'
+    ].join("\n")
+
+    function bvFetch() {
+        if (bvProc.running)
+            return
+
+        root.bvLoading = true
+        root.bvError = ""
+
+        // Sin cuenta: maximo 2 tags en total, y "rating:" cuenta como uno.
+        var tags = (root.bvTags.trim() + " rating:" + root.bvRating).trim()
+
+        var url = "https://danbooru.donmai.us/posts.json"
+            + "?limit=" + root.bvLimit
+            + "&page=" + root.bvPage
+            + "&tags=" + encodeURIComponent(tags)
+
+        bvProc.command = [
+            "curl", "-sL", "-m", "20",
+            "-A", root.userAgent,
+            "-w", "\n%{http_code}",
+            url
+        ]
+
+        bvProc.running = true
+    }
+
+    function handleBooru(raw) {
+        root.bvLoading = false
+
+        var nl = raw.lastIndexOf("\n")
+        var code = parseInt(raw.substring(nl + 1))
+        var body = raw.substring(0, nl)
+
+        if (code !== 200) {
+            root.bvError = "Error " + (isNaN(code) ? "de red" : code)
+                + (code === 422 ? " (maximo 2 tags sin cuenta)" : "")
+            return
+        }
+
+        try {
+            var data = JSON.parse(body)
+
+            if (!Array.isArray(data))
+                data = []
+
+            var okExt = ["jpg", "jpeg", "png", "webp"]
+            var out = []
+
+            for (var i = 0; i < data.length; i++) {
+                var d = data[i]
+
+                if (!d || okExt.indexOf(d.file_ext) < 0)
+                    continue
+
+                var img = d.large_file_url || d.file_url
+                var th = d.preview_file_url
+
+                if (!img || !th)
+                    continue
+
+                out.push({
+                    id: d.id,
+                    image: img,
+                    ext: d.file_ext,
+                    w: d.image_width,
+                    h: d.image_height,
+                    full: d.file_url || img,
+                    page: "https://danbooru.donmai.us/posts/" + d.id,
+                    thumb: th
+                })
+            }
+
+            root.bvPosts = out
+
+            if (out.length === 0)
+                root.bvError = root.bvPage > 1 ? "No more results" : "No results"
+            else
+                root.bvDownloadThumbs(out)
+        } catch (e) {
+            root.bvError = "Respuesta invalida"
+        }
+    }
+
+    function bvDownloadThumbs(list) {
+        root.bvThumbs = ({})
+        root.bvThumbPending = list
+
+        // si aun hay una descarga vieja, se detiene y onExited arranca la nueva
+        if (bvThumbProc.running) {
+            bvThumbProc.running = false
+            return
+        }
+
+        root.bvStartThumbs()
+    }
+
+    function bvStartThumbs() {
+        var list = root.bvThumbPending
+
+        if (!list)
+            return
+
+        root.bvThumbPending = null
+
+        var args = ["sh", "-c", root.thumbScript, "sh", root.userAgent, root.cacheDir]
+
+        for (var i = 0; i < list.length; i++) {
+            args.push(String(list[i].id))
+            args.push(list[i].thumb)
+            args.push(root.cacheDir + "/thumb-" + list[i].id + ".jpg")
+        }
+
+        bvThumbProc.command = args
+        bvThumbProc.running = true
+    }
+
+    function bvThumbReady(id) {
+        if (id === "")
+            return
+
+        var t = {}
+
+        for (var k in root.bvThumbs)
+            t[k] = root.bvThumbs[k]
+
+        t[id] = root.cacheDir + "/thumb-" + id + ".jpg"
+        root.bvThumbs = t
+    }
+
+    function bvSearch(text) {
+        root.bvTags = text.trim()
+        root.bvPage = 1
+        saveTimer.restart()
+        root.bvFetch()
+    }
+
+    function bvCycleRating() {
+        var i = root.sbRatings.indexOf(root.bvRating)
+        root.bvRating = root.sbRatings[(i + 1) % root.sbRatings.length]
+        root.bvPage = 1
+        saveTimer.restart()
+        root.bvFetch()
+    }
+
+    function bvCycleCols() {
+        root.bvCols = root.bvCols >= 4 ? 2 : root.bvCols + 1
+        saveTimer.restart()
+    }
+
+    function bvCycleLimit() {
+        var i = root.bvLimits.indexOf(root.bvLimit)
+        root.bvLimit = root.bvLimits[(i + 1) % root.bvLimits.length]
+        root.bvPage = 1
+        saveTimer.restart()
+        root.bvFetch()
+    }
+
+    function bvNextPage() {
+        root.bvPage++
+        root.bvFetch()
+    }
+
+    function bvPrevPage() {
+        if (root.bvPage <= 1)
+            return
+
+        root.bvPage--
+        root.bvFetch()
+    }
+
+    // alto/ancho de la imagen (con tope, para que no haya tiras gigantes)
+    function bvRatio(post) {
+        if (post && post.w > 0 && post.h > 0)
+            return Math.min(2.6, Math.max(0.45, post.h / post.w))
+
+        return 1.2
+    }
+
+    // reparte las imagenes en columnas (siempre en la mas corta)
+    function bvLayout(posts, cols) {
+        var out = []
+        var heights = []
+
+        for (var i = 0; i < cols; i++) {
+            out.push([])
+            heights.push(0)
+        }
+
+        for (var j = 0; j < posts.length; j++) {
+            var k = 0
+
+            for (var c = 1; c < cols; c++) {
+                if (heights[c] < heights[k])
+                    k = c
+            }
+
+            out[k].push(posts[j])
+            heights[k] += root.bvRatio(posts[j]) + 0.05
+        }
+
+        return out
+    }
+
+    function bvFlash(text) {
+        root.bvStatus = text
+        bvStatusTimer.restart()
+    }
+
+    // click en la imagen: la manda a la sidebar derecha (y la abre)
+    function bvPin(post) {
+        if (!post)
+            return
+
+        root.exitFavMode()
+
+        root.sbPosts = root.sbPosts.concat([{
+            id: post.id,
+            image: post.image,
+            ext: post.ext,
+            w: post.w,
+            h: post.h,
+            full: post.full,
+            page: post.page
+        }])
+
+        root.sbIndex = root.sbPosts.length - 1
+
+        if (!root.sidebarOpen)
+            root.toggleSidebar()
+
+        root.bvFlash("Sent to sidebar")
+    }
+
+    function bvToggleFav(post) {
+        var favs = root.sbFavorites.slice()
+        var idx = -1
+
+        for (var i = 0; i < favs.length; i++) {
+            if (favs[i].id === post.id)
+                idx = i
+        }
+
+        if (idx >= 0) {
+            favs.splice(idx, 1)
+        } else {
+            favs.push({
+                id: post.id,
+                image: post.image,
+                ext: post.ext,
+                w: post.w,
+                h: post.h,
+                full: post.full,
+                page: post.page
+            })
+        }
+
+        root.sbFavorites = favs
+        saveTimer.restart()
+    }
+
+    // descarga la imagen completa a la carpeta de wallpapers y la pone de fondo
+    function bvWallpaper(post) {
+        if (bvWallProc.running)
+            return
+
+        root.bvWallPath = root.wpDir + "/danbooru-" + post.id + "." + post.ext
+        root.bvFlash("Downloading wallpaper...")
+
+        bvWallProc.command = [
+            "sh", "-c", root.dlScript, "sh",
+            post.full, root.bvWallPath, root.userAgent
+        ]
+
+        bvWallProc.running = true
+    }
+
+    Timer {
+        id: bvStatusTimer
+
+        interval: 2500
+
+        onTriggered: root.bvStatus = ""
+    }
+
+    Process {
+        id: bvProc
+
+        stdout: StdioCollector {
+            onStreamFinished: root.handleBooru(this.text)
+        }
+    }
+
+    Process {
+        id: bvThumbProc
+
+        stdout: SplitParser {
+            onRead: data => root.bvThumbReady(data.trim())
+        }
+
+        onExited: (exitCode, exitStatus) => {
+            if (root.bvThumbPending)
+                root.bvStartThumbs()
+        }
+    }
+
+    Process {
+        id: bvWallProc
+
+        onExited: (exitCode, exitStatus) => {
+            if (exitCode === 0) {
+                if (!wpScan.running)
+                    wpScan.running = true
+
+                root.setWallpaper(root.bvWallPath)
+                root.bvFlash("Wallpaper set")
+            } else {
+                root.bvFlash("Download failed")
+            }
+        }
+    }
+
+    // =========================================================
+    // CALCULADORA
+    // Escribe una expresion y Enter. Ejemplos:
+    //   2*(3+4)^2      sin(30)      sqrt(2)      5!      10 mod 3
+    //   0xFF & 0b1010  1 << 8       ~5           4*GiB    x = 12
+    // Operadores que empiezan con + * / % ^ & | usan el ultimo
+    // resultado ("ans"). En PROG, ^ es XOR (la potencia es **).
+    // =========================================================
+
+    property bool calcDeg: true
+    property bool calcProg: false
+    property int calcBits: 32             // 8, 16, 32 o 53 (limite exacto de los numeros)
+    property real calcAns: 0
+    property var calcVars: ({})
+    property var calcHistory: []          // la mas nueva primero
+    property string calcLive: ""
+    property var calcLiveValue: null
+    property string calcError: ""
+    property int calcRecall: -1
+    property bool calcRecalling: false
+
+    readonly property var calcShownValue:
+        root.calcLiveValue !== null ? root.calcLiveValue : root.calcAns
+
+    readonly property var calcReserved: [
+        "pi", "e", "tau", "phi", "ans",
+        "kb", "mb", "gb", "tb", "kib", "mib", "gib", "tib",
+        "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
+        "sqrt", "cbrt", "abs", "log", "ln", "log2", "exp", "floor", "ceil",
+        "round", "trunc", "sign", "fact", "pow", "mod", "gcd", "lcm", "min",
+        "max", "hypot", "deg", "rad", "and", "or", "xor", "not", "shl", "shr"
+    ]
+
+    onCalcDegChanged: root.calcRefresh(calcInput.text)
+    onCalcProgChanged: root.calcRefresh(calcInput.text)
+    onCalcBitsChanged: root.calcRefresh(calcInput.text)
+
+    function calcEval(src, vars) {
+        var deg = root.calcDeg
+        var prog = root.calcProg
+        var bits = root.calcBits
+
+        var TWO32 = 4294967296
+        var M = bits >= 53 ? 9007199254740992 : Math.pow(2, bits)
+
+        // ---------- tokenizar ----------
+        var tokens = []
+        var i = 0
+        var n = src.length
+
+        while (i < n) {
+            var c = src.charAt(i)
+
+            if (c === " " || c === "\t") {
+                i++
+                continue
+            }
+
+            var rest = src.substring(i)
+
+            var m = /^(0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*\.?[0-9_]*([eE][+-]?[0-9]+)?|\.[0-9]+([eE][+-]?[0-9]+)?)/.exec(rest)
+
+            if (m) {
+                var lit = m[0].replace(/_/g, "")
+                var val
+
+                if (/^0[xX]/.test(lit))
+                    val = parseInt(lit.substring(2), 16)
+                else if (/^0[bB]/.test(lit))
+                    val = parseInt(lit.substring(2), 2)
+                else if (/^0[oO]/.test(lit))
+                    val = parseInt(lit.substring(2), 8)
+                else
+                    val = parseFloat(lit)
+
+                tokens.push({ t: "num", v: val })
+                i += m[0].length
+                continue
+            }
+
+            m = /^[A-Za-z_][A-Za-z_0-9]*/.exec(rest)
+
+            if (m) {
+                tokens.push({ t: "id", v: m[0] })
+                i += m[0].length
+                continue
+            }
+
+            var two = rest.substring(0, 2)
+
+            if (two === "**" || two === "<<" || two === ">>") {
+                tokens.push({ t: "op", v: two })
+                i += 2
+                continue
+            }
+
+            if ("+-*/%^&|~!(),".indexOf(c) >= 0) {
+                tokens.push({ t: "op", v: c })
+                i++
+                continue
+            }
+
+            throw "Unexpected '" + c + "'"
+        }
+
+        if (tokens.length === 0)
+            throw "Empty expression"
+
+        // ---------- utilidades ----------
+        var p = 0
+        var WORDOPS = ["and", "or", "xor", "not", "mod", "shl", "shr"]
+
+        function peek() {
+            return p < tokens.length ? tokens[p] : null
+        }
+
+        function isOp(o) {
+            var t = peek()
+            return t !== null && t.t === "op" && t.v === o
+        }
+
+        function isWord(w) {
+            var t = peek()
+            return t !== null && t.t === "id" && t.v.toLowerCase() === w
+        }
+
+        function eat(o) {
+            if (isOp(o)) {
+                p++
+                return true
+            }
+
+            return false
+        }
+
+        function startsPrimary() {
+            var t = peek()
+
+            if (t === null)
+                return false
+
+            if (t.t === "num")
+                return true
+
+            if (t.t === "op")
+                return t.v === "("
+
+            return WORDOPS.indexOf(t.v.toLowerCase()) < 0
+        }
+
+        function needInt(v) {
+            if (!isFinite(v) || Math.floor(v) !== v)
+                throw "Bitwise operations need integers"
+
+            return v
+        }
+
+        // entero sin signo en el ancho de palabra elegido (complemento a dos)
+        function toUnsigned(v) {
+            needInt(v)
+
+            if (v < 0)
+                v = v + M
+
+            if (v < 0 || v >= M)
+                v = v - Math.floor(v / M) * M
+
+            return v
+        }
+
+        function bitop(op, a, b) {
+            var x = toUnsigned(a)
+            var y = toUnsigned(b)
+
+            var xh = Math.floor(x / TWO32)
+            var xl = x - xh * TWO32
+            var yh = Math.floor(y / TWO32)
+            var yl = y - yh * TWO32
+
+            var rh
+            var rl
+
+            if (op === "&") {
+                rh = (xh & yh) >>> 0
+                rl = (xl & yl) >>> 0
+            } else if (op === "|") {
+                rh = (xh | yh) >>> 0
+                rl = (xl | yl) >>> 0
+            } else {
+                rh = (xh ^ yh) >>> 0
+                rl = (xl ^ yl) >>> 0
+            }
+
+            return rh * TWO32 + rl
+        }
+
+        function shl(a, b) {
+            var x = toUnsigned(a)
+            var k = needInt(b)
+
+            if (k < 0 || k > 64)
+                throw "Bad shift amount"
+
+            var r = x * Math.pow(2, k)
+            return r - Math.floor(r / M) * M
+        }
+
+        function shr(a, b) {
+            var x = toUnsigned(a)
+            var k = needInt(b)
+
+            if (k < 0 || k > 64)
+                throw "Bad shift amount"
+
+            return Math.floor(x / Math.pow(2, k))
+        }
+
+        function fact(v) {
+            needInt(v)
+
+            if (v < 0 || v > 170)
+                throw "Factorial needs 0..170"
+
+            var r = 1
+
+            for (var q = 2; q <= v; q++)
+                r *= q
+
+            return r
+        }
+
+        function gcd(a, b) {
+            a = Math.abs(needInt(a))
+            b = Math.abs(needInt(b))
+
+            while (b) {
+                var t = b
+                b = a % b
+                a = t
+            }
+
+            return a
+        }
+
+        function toRad(x) {
+            return deg ? x * Math.PI / 180 : x
+        }
+
+        function fromRad(x) {
+            return deg ? x * 180 / Math.PI : x
+        }
+
+        // evita ver 1.2e-16 en lugar de 0 (por ejemplo en sin(180))
+        function clean(x) {
+            return Math.abs(x) < 1e-14 ? 0 : x
+        }
+
+        function f1(fn) {
+            return { n: 1, f: function(a) { return fn(a[0]) } }
+        }
+
+        function f2(fn) {
+            return { n: 2, f: function(a) { return fn(a[0], a[1]) } }
+        }
+
+        var F = {
+            sin: f1(function(x) { return clean(Math.sin(toRad(x))) }),
+            cos: f1(function(x) { return clean(Math.cos(toRad(x))) }),
+            tan: f1(function(x) { return clean(Math.tan(toRad(x))) }),
+            asin: f1(function(x) { return fromRad(Math.asin(x)) }),
+            acos: f1(function(x) { return fromRad(Math.acos(x)) }),
+            atan: f1(function(x) { return fromRad(Math.atan(x)) }),
+            sinh: f1(Math.sinh),
+            cosh: f1(Math.cosh),
+            tanh: f1(Math.tanh),
+            sqrt: f1(Math.sqrt),
+            cbrt: f1(Math.cbrt),
+            abs: f1(Math.abs),
+            log: f1(Math.log10),
+            ln: f1(Math.log),
+            log2: f1(Math.log2),
+            exp: f1(Math.exp),
+            floor: f1(Math.floor),
+            ceil: f1(Math.ceil),
+            round: f1(Math.round),
+            trunc: f1(Math.trunc),
+            sign: f1(Math.sign),
+            fact: f1(fact),
+            deg: f1(function(x) { return x * 180 / Math.PI }),
+            rad: f1(function(x) { return x * Math.PI / 180 }),
+            pow: f2(Math.pow),
+            mod: f2(function(a, b) {
+                if (b === 0)
+                    throw "Division by zero"
+
+                return a % b
+            }),
+            gcd: f2(gcd),
+            lcm: f2(function(a, b) {
+                var g = gcd(a, b)
+                return g === 0 ? 0 : Math.abs(a * b) / g
+            }),
+            min: { n: -1, f: function(a) { return Math.min.apply(null, a) } },
+            max: { n: -1, f: function(a) { return Math.max.apply(null, a) } },
+            hypot: { n: -1, f: function(a) { return Math.hypot.apply(null, a) } }
+        }
+
+        var C = {
+            pi: Math.PI,
+            e: Math.E,
+            tau: 2 * Math.PI,
+            phi: (1 + Math.sqrt(5)) / 2,
+            ans: root.calcAns,
+            KB: 1e3,
+            MB: 1e6,
+            GB: 1e9,
+            TB: 1e12,
+            KiB: 1024,
+            MiB: 1048576,
+            GiB: 1073741824,
+            TiB: 1099511627776
+        }
+
+        // ---------- gramatica (de menor a mayor precedencia) ----------
+
+        function parseOr() {
+            var v = parseXor()
+
+            while (isOp("|") || isWord("or")) {
+                p++
+                v = bitop("|", v, parseXor())
+            }
+
+            return v
+        }
+
+        function parseXor() {
+            var v = parseAnd()
+
+            while ((prog && isOp("^")) || isWord("xor")) {
+                p++
+                v = bitop("^", v, parseAnd())
+            }
+
+            return v
+        }
+
+        function parseAnd() {
+            var v = parseShift()
+
+            while (isOp("&") || isWord("and")) {
+                p++
+                v = bitop("&", v, parseShift())
+            }
+
+            return v
+        }
+
+        function parseShift() {
+            var v = parseAdd()
+
+            while (true) {
+                if (isOp("<<") || isWord("shl")) {
+                    p++
+                    v = shl(v, parseAdd())
+                } else if (isOp(">>") || isWord("shr")) {
+                    p++
+                    v = shr(v, parseAdd())
+                } else {
+                    break
+                }
+            }
+
+            return v
+        }
+
+        function parseAdd() {
+            var v = parseMul()
+
+            while (true) {
+                if (isOp("+")) {
+                    p++
+                    v = v + parseMul()
+                } else if (isOp("-")) {
+                    p++
+                    v = v - parseMul()
+                } else {
+                    break
+                }
+            }
+
+            return v
+        }
+
+        function parseMul() {
+            var v = parseUnary()
+
+            while (true) {
+                if (isOp("*")) {
+                    p++
+                    v = v * parseUnary()
+                } else if (isOp("/")) {
+                    p++
+
+                    var d = parseUnary()
+
+                    if (d === 0)
+                        throw "Division by zero"
+
+                    v = v / d
+                } else if (isOp("%") || isWord("mod")) {
+                    p++
+
+                    var d2 = parseUnary()
+
+                    if (d2 === 0)
+                        throw "Division by zero"
+
+                    v = v % d2
+                } else if (startsPrimary()) {
+                    // multiplicacion implicita: 2pi, 3(4), 2sin(30)
+                    v = v * parseUnary()
+                } else {
+                    break
+                }
+            }
+
+            return v
+        }
+
+        function parseUnary() {
+            if (isOp("-")) {
+                p++
+                return -parseUnary()
+            }
+
+            if (isOp("+")) {
+                p++
+                return parseUnary()
+            }
+
+            if (isOp("~") || isWord("not")) {
+                p++
+                return M - 1 - toUnsigned(parseUnary())
+            }
+
+            return parsePow()
+        }
+
+        function parsePow() {
+            var base = parsePostfix()
+
+            if (isOp("**") || (!prog && isOp("^"))) {
+                p++
+
+                // asociativa a la derecha y deja usar 2^-1
+                var ex = parseUnary()
+                return Math.pow(base, ex)
+            }
+
+            return base
+        }
+
+        function parsePostfix() {
+            var v = parsePrimary()
+
+            while (isOp("!")) {
+                p++
+                v = fact(v)
+            }
+
+            return v
+        }
+
+        function parsePrimary() {
+            var t = peek()
+
+            if (t === null)
+                throw "Unexpected end"
+
+            if (t.t === "num") {
+                p++
+                return t.v
+            }
+
+            if (t.t === "op" && t.v === "(") {
+                p++
+
+                var inner = parseOr()
+
+                if (!eat(")"))
+                    throw "Missing )"
+
+                return inner
+            }
+
+            if (t.t === "id") {
+                p++
+
+                var name = t.v
+                var lname = name.toLowerCase()
+
+                if (isOp("(") && F[lname]) {
+                    p++
+
+                    var args = []
+
+                    if (!isOp(")")) {
+                        args.push(parseOr())
+
+                        while (eat(","))
+                            args.push(parseOr())
+                    }
+
+                    if (!eat(")"))
+                        throw "Missing )"
+
+                    var fn = F[lname]
+
+                    if (fn.n >= 0 && args.length !== fn.n)
+                        throw lname + " needs " + fn.n + " argument(s)"
+
+                    if (fn.n < 0 && args.length < 1)
+                        throw lname + " needs arguments"
+
+                    return fn.f(args)
+                }
+
+                if (F[lname])
+                    throw "Use " + lname + "(...)"
+
+                if (vars[name] !== undefined)
+                    return vars[name]
+
+                if (C[name] !== undefined)
+                    return C[name]
+
+                if (C[lname] !== undefined)
+                    return C[lname]
+
+                throw "Unknown: " + name
+            }
+
+            throw "Unexpected '" + t.v + "'"
+        }
+
+        var result = parseOr()
+
+        if (p < tokens.length)
+            throw "Unexpected '" + tokens[p].v + "'"
+
+        return result
+    }
+
+    // evalua una linea (con o sin asignacion "x = ..."); store=false = solo vista previa
+    function calcRun(src, store) {
+        try {
+            var text = src.trim()
+            var name = ""
+            var m = /^([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)$/.exec(text)
+
+            if (m) {
+                name = m[1]
+                text = m[2]
+
+                if (root.calcReserved.indexOf(name.toLowerCase()) >= 0)
+                    return { ok: false, error: "'" + name + "' is reserved" }
+            } else if (/^(\*\*|<<|>>|[+*\/%^&|])/.test(text)) {
+                // empieza con un operador: usa el ultimo resultado
+                text = "ans" + text
+            }
+
+            var v = root.calcEval(text, root.calcVars)
+
+            if (typeof v !== "number" || !isFinite(v))
+                return { ok: false, error: "Math error" }
+
+            if (store && name !== "") {
+                var vars = {}
+
+                for (var k in root.calcVars)
+                    vars[k] = root.calcVars[k]
+
+                vars[name] = v
+                root.calcVars = vars
+            }
+
+            return {
+                ok: true,
+                value: v,
+                expr: (name !== "" ? name + " = " : "") + text
+            }
+        } catch (e) {
+            return { ok: false, error: String(e) }
+        }
+    }
+
+    function calcFormat(v) {
+        if (v === null || v === undefined || typeof v !== "number" || isNaN(v))
+            return ""
+
+        if (!isFinite(v))
+            return v > 0 ? "Infinity" : "-Infinity"
+
+        var a = Math.abs(v)
+
+        if (Math.floor(v) === v && a < 1e15)
+            return String(v)
+
+        if (a !== 0 && (a >= 1e15 || a < 1e-9))
+            return v.toExponential(9).replace(/\.?0+e/, "e").replace("e+", "e")
+
+        return String(parseFloat(v.toPrecision(13)))
+    }
+
+    // el valor en decimal, hex, octal y binario (para el modo PROG)
+    function calcBaseRows(v, bits) {
+        if (v === null || v === undefined || typeof v !== "number" || !isFinite(v))
+            return []
+
+        if (Math.floor(v) !== v || Math.abs(v) >= 9007199254740992)
+            return [{ label: "", text: "integers only", copy: "" }]
+
+        var M = bits >= 53 ? 9007199254740992 : Math.pow(2, bits)
+        var u = v < 0 ? v + M : v
+
+        if (u < 0 || u >= M)
+            u = u - Math.floor(u / M) * M
+
+        var signed = bits >= 53 ? v : (u >= M / 2 ? u - M : u)
+        var hex = u.toString(16).toUpperCase()
+        var bin = u.toString(2)
+        var minLen = bits >= 53 ? 4 : bits
+
+        while (bin.length < minLen || bin.length % 4 !== 0)
+            bin = "0" + bin
+
+        var grouped = bin.replace(/(.{4})(?=.)/g, "$1 ")
+
+        return [
+            { label: "DEC", text: String(u), copy: String(u) },
+            { label: "SIGNED", text: String(signed), copy: String(signed) },
+            { label: "HEX", text: "0x" + hex, copy: "0x" + hex },
+            { label: "OCT", text: "0o" + u.toString(8), copy: "0o" + u.toString(8) },
+            { label: "BIN", text: grouped, copy: "0b" + bin }
+        ]
+    }
+
+    // botones del teclado (kind: num, op, fn, hex, clear, back, eq)
+    function calcPadModel(prog) {
+        var rows = []
+
+        function b(label, text, kind, span) {
+            rows.push({ label: label, text: text, kind: kind, span: span || 1 })
+        }
+
+        if (prog) {
+            b("AND", " & ", "op")
+            b("OR", " | ", "op")
+            b("XOR", " ^ ", "op")
+            b("NOT", "~", "op")
+            b("<<", " << ", "op")
+            b(">>", " >> ", "op")
+
+            b("A", "A", "hex")
+            b("B", "B", "hex")
+            b("C", "C", "hex")
+            b("D", "D", "hex")
+            b("E", "E", "hex")
+            b("F", "F", "hex")
+        } else {
+            b("sin", "sin(", "fn")
+            b("cos", "cos(", "fn")
+            b("tan", "tan(", "fn")
+            b("ln", "ln(", "fn")
+            b("log", "log(", "fn")
+            b("\u221a", "sqrt(", "fn")
+
+            b("asin", "asin(", "fn")
+            b("acos", "acos(", "fn")
+            b("atan", "atan(", "fn")
+            b("exp", "exp(", "fn")
+            b("x^y", "^", "fn")
+            b("n!", "!", "fn")
+        }
+
+        b("\u03c0", "pi", "fn")
+        b("e", "e", "fn")
+        b("ans", "ans", "fn")
+        b("mod", " mod ", "op")
+        b("0x", "0x", "hex")
+        b("0b", "0b", "hex")
+
+        b("7", "7", "num")
+        b("8", "8", "num")
+        b("9", "9", "num")
+        b("\u00f7", " / ", "op")
+        b("(", "(", "op")
+        b(")", ")", "op")
+
+        b("4", "4", "num")
+        b("5", "5", "num")
+        b("6", "6", "num")
+        b("\u00d7", " * ", "op")
+        b("C", "", "clear")
+        b("DEL", "", "back")
+
+        b("1", "1", "num")
+        b("2", "2", "num")
+        b("3", "3", "num")
+        b("\u2212", " - ", "op")
+        b(",", ",", "op")
+        b(".", ".", "num")
+
+        b("0", "0", "num")
+        b("00", "00", "num")
+        b("+", " + ", "op")
+        b("=", "", "eq", 3)
+
+        return rows
+    }
+
+    function calcRefresh(src) {
+        root.calcError = ""
+
+        if (src.trim() === "") {
+            root.calcLive = ""
+            root.calcLiveValue = null
+            return
+        }
+
+        var r = root.calcRun(src, false)
+
+        if (r.ok) {
+            root.calcLiveValue = r.value
+            root.calcLive = root.calcFormat(r.value)
+        } else {
+            root.calcLiveValue = null
+            root.calcLive = ""
+        }
+    }
+
+    function calcSubmit() {
+        var src = calcInput.text.trim()
+
+        if (src === "")
+            return
+
+        var r = root.calcRun(src, true)
+
+        if (!r.ok) {
+            root.calcError = r.error
+            return
+        }
+
+        root.calcAns = r.value
+
+        var h = root.calcHistory.slice()
+
+        h.unshift({ expr: r.expr, text: root.calcFormat(r.value), value: r.value })
+
+        if (h.length > 50)
+            h.length = 50
+
+        root.calcHistory = h
+
+        root.calcRecalling = true
+        calcInput.text = ""
+        root.calcRecalling = false
+        root.calcRecall = -1
+
+        saveTimer.restart()
+    }
+
+    // flechas arriba / abajo: recorre lo que ya escribiste
+    function calcRecallStep(dir) {
+        if (root.calcHistory.length === 0)
+            return
+
+        var idx = Math.max(-1, Math.min(root.calcHistory.length - 1, root.calcRecall + dir))
+
+        root.calcRecall = idx
+        root.calcRecalling = true
+        calcInput.text = idx >= 0 ? root.calcHistory[idx].expr : ""
+        calcInput.cursorPosition = calcInput.text.length
+        root.calcRecalling = false
+    }
+
+    function calcPress(entry) {
+        if (entry.kind === "clear") {
+            calcInput.text = ""
+            root.calcError = ""
+            return
+        }
+
+        if (entry.kind === "back") {
+            var pos = calcInput.cursorPosition
+
+            if (pos > 0)
+                calcInput.remove(pos - 1, pos)
+
+            return
+        }
+
+        if (entry.kind === "eq") {
+            root.calcSubmit()
+            return
+        }
+
+        calcInput.insert(calcInput.cursorPosition, entry.text)
+        calcInput.forceActiveFocus()
+    }
+
+    function calcClearHistory() {
+        root.calcHistory = []
+        root.calcVars = ({})
+        root.calcAns = 0
+        saveTimer.restart()
+    }
+
+    // =========================================================
     // CALENDARIO + FORMATO DE TIEMPO
     // =========================================================
 
@@ -3082,7 +4373,7 @@ ShellRoot {
         Rectangle {
             anchors.fill: parent
 
-            color: root.bg
+            color: root.sidebarBg
             radius: root.radius
             border.color: root.border
             border.width: 1
@@ -3129,7 +4420,7 @@ ShellRoot {
                             }
 
                             background: Rectangle {
-                                color: root.surface
+                                color: root.sidebarSurface
                                 radius: root.radius
                                 border.color: tagField.activeFocus ? root.accent : root.border
                                 border.width: 1
@@ -3396,7 +4687,7 @@ ShellRoot {
                         Layout.preferredHeight: 100
                         Layout.minimumHeight: 100
 
-                        color: root.surface
+                        color: root.sidebarSurface
                         radius: root.radius
 
                         ColumnLayout {
@@ -3608,7 +4899,7 @@ ShellRoot {
                         Layout.preferredHeight: 232
                         Layout.minimumHeight: 232
 
-                        color: root.surface
+                        color: root.sidebarSurface
                         radius: root.radius
 
                         ColumnLayout {
@@ -3708,7 +4999,7 @@ ShellRoot {
                                     Layout.preferredHeight: 16
 
                                     radius: root.radius
-                                    color: root.surfaceHi
+                                    color: root.sidebarSurfaceHi
 
                                     Text {
                                         anchors.centerIn: parent
@@ -3788,7 +5079,7 @@ ShellRoot {
 
                                         color: isToday
                                             ? root.accent
-                                            : (inMonth ? root.surfaceHi : "transparent")
+                                            : (inMonth ? root.sidebarSurfaceHi : "transparent")
 
                                         Text {
                                             anchors.centerIn: parent
@@ -3818,7 +5109,7 @@ ShellRoot {
                         Layout.preferredHeight: 100
                         Layout.minimumHeight: 100
 
-                        color: root.surface
+                        color: root.sidebarSurface
                         radius: root.radius
 
                         ColumnLayout {
@@ -3912,7 +5203,7 @@ ShellRoot {
                         Layout.fillHeight: true
                         Layout.minimumHeight: 140
 
-                        color: root.surface
+                        color: root.sidebarSurface
                         radius: root.radius
 
                         ColumnLayout {
@@ -3946,7 +5237,7 @@ ShellRoot {
                                     Layout.preferredHeight: 18
 
                                     radius: root.radius
-                                    color: root.dnd ? root.accent : root.surfaceHi
+                                    color: root.dnd ? root.accent : root.sidebarSurfaceHi
 
                                     Text {
                                         anchors.centerIn: parent
@@ -3997,7 +5288,7 @@ ShellRoot {
                                 }
 
                                 background: Rectangle {
-                                    color: root.surfaceHi
+                                    color: root.sidebarSurfaceHi
                                     radius: root.radius
                                     border.color: notifFilterField.activeFocus ? root.accent : root.border
                                     border.width: 1
@@ -4043,7 +5334,7 @@ ShellRoot {
                                     height: nRow.implicitHeight + 12
 
                                     radius: root.radius
-                                    color: root.surfaceHi
+                                    color: root.sidebarSurfaceHi
 
                                     border.width: modelData.critical ? 1 : 0
                                     border.color: root.danger
@@ -4186,7 +5477,7 @@ ShellRoot {
                     Layout.preferredWidth: 32
                     Layout.fillHeight: true
 
-                    color: root.surface
+                    color: root.sidebarSurface
                     radius: root.radius
 
                     ColumnLayout {
@@ -4220,7 +5511,7 @@ ShellRoot {
 
                                 color: on
                                     ? root.accent
-                                    : (stripArea.containsMouse ? root.surfaceHi : "transparent")
+                                    : (stripArea.containsMouse ? root.sidebarSurfaceHi : "transparent")
 
                                 Text {
                                     anchors.centerIn: parent
@@ -4271,7 +5562,7 @@ ShellRoot {
                             Layout.preferredHeight: 24
 
                             radius: root.radius
-                            color: closeArea.containsMouse ? root.surfaceHi : "transparent"
+                            color: closeArea.containsMouse ? root.sidebarSurfaceHi : "transparent"
 
                             Text {
                                 anchors.centerIn: parent
@@ -5374,6 +6665,967 @@ ShellRoot {
                         family: root.fontFamily
                         pixelSize: 12
                         bold: true
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================
+    // BARRA IZQUIERDA (Super + L)
+    // Mismo diseno que la derecha: tira de iconos para cambiar de
+    // pestana (booru / calculadora). Reserva su espacio; si prefieres
+    // que flote encima de las ventanas, cambia Auto por Ignore.
+    // =========================================================
+
+    PanelWindow {
+        id: leftBar
+
+        visible: root.leftOpen
+
+        anchors {
+            top: true
+            left: true
+            bottom: true
+        }
+
+        margins {
+            top: 2
+            left: 6
+            bottom: 6
+        }
+
+        exclusionMode: ExclusionMode.Auto
+        implicitWidth: 420
+        color: "transparent"
+
+        WlrLayershell.namespace: "qs-leftbar"
+
+        // la calculadora toma el teclado entero mientras esta abierta
+        // (Esc o Super + L la cierran); el booru solo cuando haces click
+        WlrLayershell.keyboardFocus: (root.leftOpen && root.leftTab === "calc")
+            ? WlrKeyboardFocus.Exclusive
+            : WlrKeyboardFocus.OnDemand
+
+        Rectangle {
+            anchors.fill: parent
+
+            color: root.sidebarBg
+            radius: root.radius
+            border.color: root.border
+            border.width: 1
+
+            RowLayout {
+                anchors {
+                    fill: parent
+                    margins: 8
+                }
+
+                spacing: 8
+
+                // ================= TIRA DE PESTANAS =================
+
+                Rectangle {
+                    Layout.preferredWidth: 32
+                    Layout.fillHeight: true
+
+                    color: root.sidebarSurface
+                    radius: root.radius
+
+                    ColumnLayout {
+                        anchors {
+                            fill: parent
+                            margins: 4
+                        }
+
+                        spacing: 4
+
+                        Repeater {
+                            model: [
+                                { icon: "\uf03e", key: "booru" },
+                                { icon: "\uf1ec", key: "calc" }
+                            ]
+
+                            Rectangle {
+                                id: ltBtn
+
+                                required property var modelData
+
+                                readonly property bool on: root.leftTab === modelData.key
+
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 24
+
+                                radius: root.radius
+
+                                color: on
+                                    ? root.accent
+                                    : (ltArea.containsMouse ? root.sidebarSurfaceHi : "transparent")
+
+                                Text {
+                                    anchors.centerIn: parent
+
+                                    text: ltBtn.modelData.icon
+                                    color: ltBtn.on ? root.accentText : "white"
+
+                                    font {
+                                        family: root.fontFamily
+                                        pixelSize: 13
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: ltArea
+
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    onClicked: root.setLeftTab(ltBtn.modelData.key)
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillHeight: true }
+
+                        // cerrar
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 24
+
+                            radius: root.radius
+                            color: ltCloseArea.containsMouse ? root.sidebarSurfaceHi : "transparent"
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "\uf00d"
+                                color: root.danger
+
+                                font {
+                                    family: root.fontFamily
+                                    pixelSize: 13
+                                }
+                            }
+
+                            MouseArea {
+                                id: ltCloseArea
+
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: root.leftOpen = false
+                            }
+                        }
+                    }
+                }
+
+                // ================= CONTENIDO =================
+
+                Item {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+
+                    // ---------------------------------------------
+                    // PESTANA: VISOR DE DANBOORU
+                    // ---------------------------------------------
+                    ColumnLayout {
+                        id: bvPane
+
+                        anchors.fill: parent
+                        visible: root.leftTab === "booru"
+                        spacing: 8
+
+                        // buscador + rating + recargar
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            TextField {
+                                id: bvTagField
+
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 28
+
+                                placeholderText: "Tag + Enter (max 2)"
+
+                                color: "white"
+                                placeholderTextColor: "#888888"
+
+                                font {
+                                    family: root.fontFamily
+                                    pixelSize: 11
+                                }
+
+                                background: Rectangle {
+                                    color: root.sidebarSurface
+                                    radius: root.radius
+                                    border.color: bvTagField.activeFocus ? root.accent : root.border
+                                    border.width: 1
+                                }
+
+                                onAccepted: root.bvSearch(text)
+
+                                Keys.onEscapePressed: root.leftOpen = false
+                            }
+
+                            Rectangle {
+                                Layout.preferredWidth: 84
+                                Layout.preferredHeight: 28
+
+                                color: root.accent
+                                radius: root.radius
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: root.bvRating
+                                    color: root.accentText
+
+                                    font {
+                                        family: root.fontFamily
+                                        pixelSize: 10
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: root.bvCycleRating()
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.preferredWidth: 28
+                                Layout.preferredHeight: 28
+
+                                color: root.sidebarSurfaceHi
+                                radius: root.radius
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "\uf021"
+                                    color: "white"
+                                    font.family: root.fontFamily
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: root.bvFetch()
+                                }
+                            }
+                        }
+
+                        // paginas + columnas + imagenes por pagina
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Rectangle {
+                                Layout.preferredWidth: 26
+                                Layout.preferredHeight: 22
+
+                                color: root.sidebarSurfaceHi
+                                radius: root.radius
+                                opacity: root.bvPage > 1 ? 1 : 0.4
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "\uf053"
+                                    color: "white"
+                                    font.family: root.fontFamily
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: root.bvPrevPage()
+                                }
+                            }
+
+                            Text {
+                                text: "Page " + root.bvPage
+                                color: "white"
+
+                                font {
+                                    family: root.fontFamily
+                                    pixelSize: 11
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.preferredWidth: 26
+                                Layout.preferredHeight: 22
+
+                                color: root.sidebarSurfaceHi
+                                radius: root.radius
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "\uf054"
+                                    color: "white"
+                                    font.family: root.fontFamily
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: root.bvNextPage()
+                                }
+                            }
+
+                            Item { Layout.fillWidth: true }
+
+                            Rectangle {
+                                Layout.preferredWidth: 50
+                                Layout.preferredHeight: 22
+
+                                color: root.sidebarSurfaceHi
+                                radius: root.radius
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: root.bvCols + " cols"
+                                    color: "white"
+
+                                    font {
+                                        family: root.fontFamily
+                                        pixelSize: 10
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: root.bvCycleCols()
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.preferredWidth: 56
+                                Layout.preferredHeight: 22
+
+                                color: root.sidebarSurfaceHi
+                                radius: root.radius
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: root.bvLimit + " / pg"
+                                    color: "white"
+
+                                    font {
+                                        family: root.fontFamily
+                                        pixelSize: 10
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: root.bvCycleLimit()
+                                }
+                            }
+                        }
+
+                        // estado
+                        Text {
+                            Layout.fillWidth: true
+
+                            text: root.bvLoading
+                                ? "Loading..."
+                                : (root.bvError !== ""
+                                    ? root.bvError
+                                    : (root.bvStatus !== ""
+                                        ? root.bvStatus
+                                        : "Click = send to sidebar   \u2022   hover for more"))
+
+                            color: root.bvError !== "" ? root.danger : root.textDim
+                            elide: Text.ElideRight
+
+                            font {
+                                family: root.fontFamily
+                                pixelSize: 10
+                            }
+                        }
+
+                        // cuadricula
+                        Flickable {
+                            id: bvFlick
+
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+
+                            clip: true
+                            contentWidth: width
+                            contentHeight: bvRow.height
+                            boundsBehavior: Flickable.StopAtBounds
+
+                            ScrollBar.vertical: ScrollBar { }
+
+                            readonly property real colW: (width - 6 * (root.bvCols - 1)) / root.bvCols
+
+                            Row {
+                                id: bvRow
+
+                                spacing: 6
+
+                                Repeater {
+                                    model: root.bvLayout(root.bvPosts, root.bvCols)
+
+                                    Column {
+                                        id: bvCol
+
+                                        required property var modelData
+
+                                        spacing: 6
+
+                                        Repeater {
+                                            model: bvCol.modelData
+
+                                            Rectangle {
+                                                id: bvCell
+
+                                                required property var modelData
+
+                                                width: bvFlick.colW
+                                                height: Math.round(bvFlick.colW * root.bvRatio(modelData))
+
+                                                color: root.surface
+                                                radius: root.radius
+                                                clip: true
+
+                                                Image {
+                                                    anchors.fill: parent
+
+                                                    source: root.bvThumbs[bvCell.modelData.id]
+                                                        ? root.fileUrl(root.bvThumbs[bvCell.modelData.id])
+                                                        : ""
+
+                                                    asynchronous: true
+                                                    fillMode: Image.PreserveAspectCrop
+
+                                                    opacity: status === Image.Ready ? 1 : 0
+
+                                                    Behavior on opacity {
+                                                        NumberAnimation { duration: 150 }
+                                                    }
+                                                }
+
+                                                HoverHandler {
+                                                    id: bvHover
+                                                }
+
+                                                // click = enviar a la sidebar derecha
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    onClicked: root.bvPin(bvCell.modelData)
+                                                }
+
+                                                // acciones al pasar el mouse
+                                                Rectangle {
+                                                    visible: bvHover.hovered
+
+                                                    anchors {
+                                                        left: parent.left
+                                                        right: parent.right
+                                                        bottom: parent.bottom
+                                                    }
+
+                                                    height: 26
+                                                    color: "#cc000000"
+
+                                                    RowLayout {
+                                                        anchors.centerIn: parent
+                                                        spacing: 14
+
+                                                        Text {
+                                                            text: root.isFav(bvCell.modelData, root.sbFavorites) ? "\uf004" : "\uf08a"
+                                                            color: root.isFav(bvCell.modelData, root.sbFavorites) ? "#ff7aa8" : "white"
+                                                            font.family: root.fontFamily
+
+                                                            MouseArea {
+                                                                anchors.fill: parent
+                                                                anchors.margins: -5
+                                                                onClicked: root.bvToggleFav(bvCell.modelData)
+                                                            }
+                                                        }
+
+                                                        Text {
+                                                            text: "\uf08e"
+                                                            color: "white"
+                                                            font.family: root.fontFamily
+
+                                                            MouseArea {
+                                                                anchors.fill: parent
+                                                                anchors.margins: -5
+                                                                onClicked: Quickshell.execDetached(["xdg-open", bvCell.modelData.page])
+                                                            }
+                                                        }
+
+                                                        Text {
+                                                            text: "\uf0c5"
+                                                            color: "white"
+                                                            font.family: root.fontFamily
+
+                                                            MouseArea {
+                                                                anchors.fill: parent
+                                                                anchors.margins: -5
+
+                                                                onClicked: {
+                                                                    Quickshell.execDetached(["wl-copy", bvCell.modelData.full])
+                                                                    root.bvFlash("URL copied")
+                                                                }
+                                                            }
+                                                        }
+
+                                                        Text {
+                                                            text: "\uf03e"
+                                                            color: root.accent
+                                                            font.family: root.fontFamily
+
+                                                            MouseArea {
+                                                                anchors.fill: parent
+                                                                anchors.margins: -5
+                                                                onClicked: root.bvWallpaper(bvCell.modelData)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ---------------------------------------------
+                    // PESTANA: CALCULADORA
+                    // ---------------------------------------------
+                    ColumnLayout {
+                        id: calcPane
+
+                        anchors.fill: parent
+                        visible: root.leftTab === "calc"
+                        spacing: 8
+
+                        // modos
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Rectangle {
+                                Layout.preferredWidth: 46
+                                Layout.preferredHeight: 22
+
+                                radius: root.radius
+                                color: root.sidebarSurfaceHi
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: root.calcDeg ? "DEG" : "RAD"
+                                    color: root.accent
+
+                                    font {
+                                        family: root.fontFamily
+                                        pixelSize: 10
+                                        bold: true
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        root.calcDeg = !root.calcDeg
+                                        saveTimer.restart()
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.preferredWidth: 52
+                                Layout.preferredHeight: 22
+
+                                radius: root.radius
+                                color: root.calcProg ? root.accent : root.sidebarSurfaceHi
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: root.calcProg ? "PROG" : "SCI"
+                                    color: root.calcProg ? root.accentText : "white"
+
+                                    font {
+                                        family: root.fontFamily
+                                        pixelSize: 10
+                                        bold: true
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        root.calcProg = !root.calcProg
+                                        saveTimer.restart()
+                                    }
+                                }
+                            }
+
+                            // ancho de palabra (solo en PROG)
+                            Repeater {
+                                model: root.calcProg ? [8, 16, 32, 53] : []
+
+                                Rectangle {
+                                    id: bitChip
+
+                                    required property var modelData
+
+                                    Layout.preferredWidth: 30
+                                    Layout.preferredHeight: 22
+
+                                    radius: root.radius
+                                    color: root.calcBits === modelData ? root.accent : root.sidebarSurfaceHi
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: bitChip.modelData
+                                        color: root.calcBits === bitChip.modelData ? root.accentText : "white"
+
+                                        font {
+                                            family: root.fontFamily
+                                            pixelSize: 10
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: {
+                                            root.calcBits = bitChip.modelData
+                                            saveTimer.restart()
+                                        }
+                                    }
+                                }
+                            }
+
+                            Item { Layout.fillWidth: true }
+
+                            // borrar historial y variables
+                            Text {
+                                visible: root.calcHistory.length > 0
+
+                                text: "\uf1f8"
+                                color: "white"
+                                font.family: root.fontFamily
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -6
+                                    onClicked: root.calcClearHistory()
+                                }
+                            }
+                        }
+
+                        // historial (lo mas nuevo abajo, junto al campo)
+                        ListView {
+                            id: calcList
+
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Layout.minimumHeight: 60
+
+                            clip: true
+                            spacing: 6
+                            verticalLayoutDirection: ListView.BottomToTop
+
+                            model: root.calcHistory
+
+                            delegate: Item {
+                                id: hItem
+
+                                required property var modelData
+
+                                width: calcList.width
+                                height: hCol.implicitHeight
+
+                                ColumnLayout {
+                                    id: hCol
+
+                                    anchors {
+                                        left: parent.left
+                                        right: parent.right
+                                    }
+
+                                    spacing: 0
+
+                                    Text {
+                                        Layout.fillWidth: true
+
+                                        text: hItem.modelData.expr
+                                        color: root.textDim
+                                        horizontalAlignment: Text.AlignRight
+                                        elide: Text.ElideLeft
+
+                                        font {
+                                            family: root.fontFamily
+                                            pixelSize: 11
+                                        }
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+
+                                        text: hItem.modelData.text
+                                        color: "white"
+                                        horizontalAlignment: Text.AlignRight
+                                        elide: Text.ElideLeft
+
+                                        font {
+                                            family: root.fontFamily
+                                            pixelSize: 16
+                                            bold: true
+                                        }
+                                    }
+                                }
+
+                                // click = poner el resultado en el campo; click derecho = copiarlo
+                                MouseArea {
+                                    anchors.fill: parent
+                                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+
+                                    onClicked: mouse => {
+                                        if (mouse.button === Qt.RightButton) {
+                                            Quickshell.execDetached(["wl-copy", hItem.modelData.text])
+                                        } else {
+                                            calcInput.insert(calcInput.cursorPosition, hItem.modelData.text)
+                                            calcInput.forceActiveFocus()
+                                        }
+                                    }
+                                }
+                            }
+
+                            // ayuda cuando aun no hay nada
+                            Text {
+                                visible: root.calcHistory.length === 0
+
+                                anchors.centerIn: parent
+                                width: parent.width - 20
+
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.WordWrap
+
+                                text: "Type an expression and press Enter\n\n"
+                                    + "2*(3+4)^2   sin(30)   5!\n"
+                                    + "0xFF & 0b1010   1 << 8   4*GiB\n"
+                                    + "x = 12   then   x*2\n\n"
+                                    + "Up/Down = previous lines"
+
+                                color: root.textDim
+
+                                font {
+                                    family: root.fontFamily
+                                    pixelSize: 11
+                                }
+                            }
+                        }
+
+                        // campo de entrada
+                        TextField {
+                            id: calcInput
+
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 38
+
+                            placeholderText: "expression..."
+
+                            color: "white"
+                            placeholderTextColor: "#888888"
+                            selectByMouse: true
+
+                            font {
+                                family: root.fontFamily
+                                pixelSize: 15
+                            }
+
+                            background: Rectangle {
+                                color: root.sidebarSurface
+                                radius: root.radius
+                                border.color: calcInput.activeFocus ? root.accent : root.border
+                                border.width: 1
+                            }
+
+                            onTextChanged: {
+                                if (!root.calcRecalling)
+                                    root.calcRecall = -1
+
+                                root.calcRefresh(text)
+                            }
+
+                            onAccepted: root.calcSubmit()
+
+                            Keys.onPressed: event => {
+                                if (event.key === Qt.Key_Up) {
+                                    root.calcRecallStep(1)
+                                    event.accepted = true
+
+                                } else if (event.key === Qt.Key_Down) {
+                                    root.calcRecallStep(-1)
+                                    event.accepted = true
+
+                                } else if (event.key === Qt.Key_Escape) {
+                                    root.leftOpen = false
+                                    event.accepted = true
+                                }
+                            }
+                        }
+
+                        // resultado en vivo / error
+                        Text {
+                            Layout.fillWidth: true
+
+                            horizontalAlignment: Text.AlignRight
+
+                            text: root.calcError !== ""
+                                ? root.calcError
+                                : (root.calcLive !== "" ? "= " + root.calcLive : " ")
+
+                            color: root.calcError !== "" ? root.danger : root.accent
+                            elide: Text.ElideLeft
+
+                            font {
+                                family: root.fontFamily
+                                pixelSize: 13
+                                bold: true
+                            }
+                        }
+
+                        // conversiones de base (solo en PROG)
+                        Rectangle {
+                            visible: root.calcProg
+
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: baseCol.implicitHeight + 12
+
+                            color: root.sidebarSurface
+                            radius: root.radius
+
+                            ColumnLayout {
+                                id: baseCol
+
+                                anchors {
+                                    left: parent.left
+                                    right: parent.right
+                                    top: parent.top
+                                    margins: 6
+                                }
+
+                                spacing: 2
+
+                                Repeater {
+                                    model: root.calcBaseRows(root.calcShownValue, root.calcBits)
+
+                                    RowLayout {
+                                        id: baseRow
+
+                                        required property var modelData
+
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        Text {
+                                            Layout.preferredWidth: 54
+
+                                            text: baseRow.modelData.label
+                                            color: root.accent
+
+                                            font {
+                                                family: root.fontFamily
+                                                pixelSize: 10
+                                                bold: true
+                                            }
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+
+                                            text: baseRow.modelData.text
+                                            color: "white"
+                                            elide: Text.ElideRight
+
+                                            font {
+                                                family: root.fontFamily
+                                                pixelSize: 11
+                                            }
+
+                                            // click = copiar
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                onClicked: {
+                                                    if (baseRow.modelData.copy !== "")
+                                                        Quickshell.execDetached(["wl-copy", baseRow.modelData.copy])
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // teclado
+                        GridLayout {
+                            Layout.fillWidth: true
+
+                            columns: 6
+                            rowSpacing: 4
+                            columnSpacing: 4
+
+                            Repeater {
+                                model: root.calcPadModel(root.calcProg)
+
+                                Rectangle {
+                                    id: padBtn
+
+                                    required property var modelData
+
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 40
+                                    Layout.preferredHeight: 30
+                                    Layout.columnSpan: modelData.span
+
+                                    radius: root.radius
+
+                                    color: {
+                                        if (modelData.kind === "eq")
+                                            return padArea.pressed ? root.accentText : root.accent
+
+                                        if (modelData.kind === "num")
+                                            return padArea.containsMouse ? root.sidebarSurfaceHi : root.sidebarSurface
+
+                                        return padArea.containsMouse ? root.sidebarSurface : root.sidebarSurfaceHi
+                                    }
+
+                                    Text {
+                                        anchors.centerIn: parent
+
+                                        text: padBtn.modelData.label
+
+                                        color: {
+                                            if (padBtn.modelData.kind === "eq")
+                                                return root.accentText
+
+                                            if (padBtn.modelData.kind === "clear")
+                                                return root.danger
+
+                                            if (padBtn.modelData.kind === "fn" || padBtn.modelData.kind === "hex")
+                                                return root.accent
+
+                                            return "white"
+                                        }
+
+                                        font {
+                                            family: root.fontFamily
+                                            pixelSize: 12
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: padArea
+
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        onClicked: root.calcPress(padBtn.modelData)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
